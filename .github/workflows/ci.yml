@@ -23,9 +23,64 @@ jobs:
         id: tests
         run: pytest
 
+      - name: Send an email if pytest fails
+        if: failure() && steps.tests.outcome == 'failure' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.MAIL_SERVER }}
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          from: ${{ secrets.MAIL_USERNAME }}
+          to: ${{ secrets.MAIL_TO }}
+          subject: FlaskApp unit tests failed
+          body: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build Docker image
         run: docker build -t flaskapp .
+      - name: Save the image
+        if: github.event_name == 'push'
+        run: docker save flaskapp:latest -o flaskapp.tar
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: flaskapp
+          path: flaskapp.tar
+          retention-days: 1
+
+  publish:
+    needs: [test, build]
+    if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: flaskapp
+      - name: Load the Docker image
+        run: docker load -i flaskapp.tar
+      - name: Push to Docker Hub
+        env:
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+          docker tag flaskapp:latest "$DOCKER_USERNAME/flaskapp:latest"
+          docker push "$DOCKER_USERNAME/flaskapp:latest"
+      - name: Push to GitHub Container Registry
+        if: vars.PUSH_TO_GHCR == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          docker tag flaskapp:latest "ghcr.io/$owner/flaskapp:latest"
+          docker push "ghcr.io/$owner/flaskapp:latest"
